@@ -1,0 +1,8 @@
+numpy
+scipy
+soundfile
+pyroomacoustics
+pyqtgraph
+PyQt6
+pyyaml
+matplotlib

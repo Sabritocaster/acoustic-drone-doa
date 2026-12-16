@@ -1,0 +1,26 @@
+# Secrets
+firmware/include/secrets.h
+
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/.browse.c_cpp.db*
+firmware/.vscode/c_cpp_properties.json
+firmware/.vscode/launch.json
+firmware/.vscode/ipch
+
+# Recordings (large files)
+recordings/*
+!recordings/.gitkeep
+*.wav
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+.DS_Store
+
+# Editor settings
+.vscode/
