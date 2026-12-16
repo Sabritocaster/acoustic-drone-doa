@@ -145,7 +145,8 @@ def main():
         print("\nFree geometry fit needs at least two non-opposite azimuths.")
 
     print("\nA good fit has residual well below 0.5 samples. If identity is best, put its delay into\n"
-          "config.yaml -> calibration.channel_delay_samples (relative values; M1 = 0).")
+          "config.yaml -> calibration.channel_delay_samples (relative values; M1 = 0)\n"
+          f"and set calibration.sample_rate to {fs}.")
 
 
 if __name__ == "__main__":

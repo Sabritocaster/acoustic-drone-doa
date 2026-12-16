@@ -46,36 +46,32 @@ Place the microphones in a square, all facing the same way, with the sound ports
 - Axes: x points right, y points front, z points up.
 - Channel order in all data is `[M1, M2, M3, M4]`.
 
-`host/config.yaml` stores the measured position of each **recorded channel**, which may differ from the nominal layout above. In the calibration of 13 November 2026, channel 1 was on the left, 2 at the back, 3 on the right and 4 at the front, all about 2 cm from the center. Reported angles are relative to the direction used as 0° during calibration.
+`host/config.yaml` stores the measured position of each **recorded channel**, which may differ from the nominal layout above. In the calibration of 16 December 2026, the channels matched the nominal layout, about 4 cm from the center. Reported angles are relative to the direction used as 0° during calibration.
 
 ## Firmware setup
 
-1. Copy `firmware/include/secrets.example.h` to `firmware/include/secrets.h` and fill it in:
+Connect the board by USB, then build and upload:
 
-   ```c
-   #define WIFI_SSID "your-ssid"       // 2.4 GHz only
-   #define WIFI_PASS "your-password"
-   #define HOST_IP   "192.168.1.100"   // IP address of the receiving computer
-   #define HOST_PORT 5005
-   ```
+```bash
+cd firmware
+pio run -t upload
+```
 
-   On macOS, `ipconfig getifaddr en0` usually prints the Wi-Fi IP address.
+Close any program that uses the serial port before uploading. Then check the stream from the `host/` folder (install the dependencies first, see below):
 
-2. Build, upload and open the serial monitor:
-
-   ```bash
-   cd firmware
-   pio run -t upload
-   pio device monitor -b 115200
-   ```
+```bash
+python3 receiver.py --duration 20
+```
 
 The output should include lines like these:
 
 ```
-Wi-Fi: connected, IP 192.168.1.x, RSSI -58 dBm, channel 6
-UDP  : -> 192.168.1.100:5005, 1300 B/packet, 100.0 packets/s
-t=   6399 ms | pkts 170 sent 170 | poolDrop 0 sendErr 0 | rdErr 0 0 | resync 0 | clip 0 | qMax 1 | HPF 1 | RSSI -59
+Stream: fs=10000 Hz, 160 frames x 4 ch
+  [esp32] t=   6399 ms | pkts 170 sent 170 | poolDrop 0 | rdErr 0 0 | resync 0 | clip 0 | qMax 1 | HPF 1
+[    2.0s]   62.5 pkt/s  lost    0 (total 0, 0.000%, max burst 0)  badCRC 0 restarts 0 | dBFS M1 ...
 ```
+
+The port carries binary audio, so the PlatformIO serial monitor shows unreadable characters. Use `receiver.py` instead; it prints the ESP32 status lines.
 
 The firmware uses the legacy I2S driver and needs Arduino-ESP32 **core 2.0.x**. `platformio.ini` pins `espressif32@6.9.0` for this reason; do not upgrade it without migrating the I2S code.
 
@@ -88,7 +84,7 @@ cd host
 python3 -m pip install -r requirements.txt
 ```
 
-Run all commands below from `host/`. The computer and the ESP32 must be on the same network. `viz.py`, `recorder.py` and `receiver.py` listen on the same UDP port, so **run only one of them at a time**.
+Run all commands below from `host/`. The scripts find the board by its CP2102 chip; use `--port` to choose a device yourself. `viz.py`, `recorder.py` and `receiver.py` share one serial port, so **run only one of them at a time**.
 
 ### Live display
 
@@ -142,9 +138,9 @@ Lost packets are filled with zeros to keep the timeline intact, and offline dire
 | `python3 tools/inspect_wav.py <wav>` | Checks channel levels, clipping, correlation and I2S port alignment |
 | `python3 tools/offline_doa.py <wav> --plot` | Estimates azimuth over a recording and saves a PNG plot |
 | `python3 tools/calibrate.py <wav...>` | Measures channel order, channel delays and microphone positions |
-| `python3 tools/fake_sender.py --port 5015 --rotate 30 --seconds 60` | Simulates a rotating source without hardware |
+| `python3 tools/fake_sender.py --rotate 30 --seconds 60` | Simulates a rotating source without hardware |
 
-To view the simulator, run `python3 viz.py --port 5015 --no-record` in another terminal.
+The simulator waits for a client. To view it, run `python3 viz.py --port socket://localhost:5015 --no-record` in another terminal.
 
 ## Configuration
 
@@ -154,7 +150,8 @@ Upload the firmware again after changing any of these.
 
 | Setting | Value | Meaning |
 |---|---|---|
-| `SAMPLE_RATE_HZ` | 16000 | Sample rate. 32000 and 48000 are planned; 48 kHz is close to the practical Wi-Fi limit |
+| `SAMPLE_RATE_HZ` | 10000 | Sample rate. Uses 88% of the serial line; the build fails if a rate does not fit |
+| `SERIAL_BAUD` | 921600 | Serial speed. The CP2102 supports up to about 1 Mbaud |
 | `SAMPLE_SHIFT` | 14 | Right shift from 32-bit samples to int16. Increase it if clipping is frequent |
 | `I2S0_SWAP_LR`, `I2S1_SWAP_LR` | 1 | Left/right channel mapping of each port |
 | `I2S_ODD_SLOT_DELAY` | 1 | Delays the odd slot by one sample to align the channels |
@@ -162,7 +159,6 @@ Upload the firmware again after changing any of these.
 | `HPF_DEFAULT_ON` | 1 | High-pass filter state at boot |
 | `HPF_CUTOFF_HZ` | 20 | High-pass cutoff frequency |
 | `DMA_BUF_LEN` | 160 | Frames per DMA buffer and per packet |
-| `CTRL_PORT` | 5006 | UDP port for control commands |
 
 The 20 Hz high-pass filter stops very low-frequency drift from clipping the int16 samples. It is identical on all channels, so it does not affect direction finding.
 
@@ -170,13 +166,15 @@ The 20 Hz high-pass filter stops very low-frequency drift from clipping the int1
 
 | Setting | Meaning |
 |---|---|
-| `network.udp_port`, `network.ctrl_port` | Must match the firmware |
+| `serial.port` | `auto`, or a device such as `/dev/cu.usbserial-0001` |
+| `serial.baudrate` | Must match `SERIAL_BAUD` in the firmware |
 | `array.mics` | Position of each recorded channel, in meters |
 | `array.speed_of_sound` | Speed of sound in m/s, default 343 |
 | `processing.bandpass_hz` | Frequency band used for direction finding, default 200–4000 Hz |
 | `processing.window`, `processing.hop` | Window length and step, default 4096 and 2048 samples |
 | `processing.azimuth_step_deg` | Azimuth search step, default 1° |
 | `calibration.channel_delay_samples` | Remaining delay of each channel, normally close to zero |
+| `calibration.sample_rate` | Sample rate of the recordings used for that calibration |
 | `recording.dir` | Output folder for recordings |
 
 ## Calibration
@@ -206,13 +204,13 @@ Calibrate when you build a new array, change the microphone positions, or get wr
    |---|---|---|
    | `residual` | Below 0.5 samples | The room may be too reverberant or the source may have moved; record again |
    | `x cm`, `y cm`, `radius cm` | Match `config.yaml` | Update `array.mics`, converting to meters |
-   | `delay d` | Close to zero | Put small values in `calibration.channel_delay_samples`; fix whole-sample offsets in the firmware |
+   | `delay d` | Close to zero | Put small values in `calibration.channel_delay_samples` and set `calibration.sample_rate`; fix whole-sample offsets in the firmware |
 
 6. Record one more known angle, such as 45°, and check it with `tools/offline_doa.py`.
 
 ## Packet format
 
-Packets are little-endian and sent to UDP port 5005. Each one holds a 20-byte header and, by default, 1280 bytes of audio.
+The serial line runs at 921600 baud, 8N1. All values are little-endian. An audio packet holds a 20-byte header and, by default, 1280 bytes of audio.
 
 | Offset | Size | Field |
 |---|---|---|
@@ -223,14 +221,23 @@ Packets are little-endian and sent to UDP port 5005. Each one holds a 20-byte he
 | 14 | 2 | `frames` in this packet, default 160 |
 | 16 | 1 | `channels` = 4 |
 | 17 | 1 | `bits` = 16 |
-| 18 | 2 | reserved |
+| 18 | 2 | `crc` of bytes 0–17 and the audio |
 | 20 | … | int16 samples, interleaved `[M1, M2, M3, M4]` |
 
-The receiver detects loss from gaps in `seq`.
+Status lines and command replies use a shorter text packet:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `magic` = `0xD0A0A002` |
+| 4 | 2 | `len`, number of text bytes |
+| 6 | 2 | `crc` of bytes 0–5 and the text |
+| 8 | … | text, starting with `R:` (reply) or `L:` (status line) |
+
+The checksum is CRC-16/CCITT-FALSE. The receiver drops packets with a wrong checksum and detects loss from gaps in `seq`.
 
 ## Control commands
 
-Send these as UDP text to port 5006 on the ESP32, or type them in the serial monitor.
+Send these with `receiver.py`, for example `python3 receiver.py --cmd SYNC --duration 10`.
 
 | Command | Effect | Reply |
 |---|---|---|
@@ -244,11 +251,11 @@ Send these as UDP text to port 5006 on the ESP32, or type them in the serial mon
 
 | Symptom | What to check |
 |---|---|
-| ESP32 does not join Wi-Fi | The network must be 2.4 GHz. Check the name and password, and upload again after editing `secrets.h` |
-| iPhone hotspot is not found | Turn on "Maximize Compatibility". Default iPhone names contain a curly apostrophe (`’`); copy it exactly into `secrets.h` |
-| Wi-Fi works but no data arrives | `HOST_IP` must be the computer's current address, which can change with the network |
-| `poolDrop` or `sendErr` keeps rising | The ESP32 cannot send fast enough. Improve the signal or lower the sample rate |
-| The computer reports loss but the ESP32 shows no errors | Packets are lost on the network. Move closer to the router and aim for an RSSI above -70 dBm |
+| `No CP2102 serial port found` | Use a USB data cable, not a charge-only one, and try another USB port |
+| `Cannot open ...` | Another program is using the port. Close `viz.py`, `recorder.py`, `receiver.py` or the serial monitor |
+| The port opens but no data arrives | Upload the current firmware, and check that `serial.baudrate` matches `SERIAL_BAUD` |
+| `badCRC` or lost packets keep rising | Bytes are lost on the USB side. Use a shorter cable and avoid USB hubs |
+| `poolDrop` keeps rising | The serial line is too slow for the sample rate. Check `SAMPLE_RATE_HZ` and `SERIAL_BAUD` |
 | The second `rdErr` number rises | The second I2S port is not receiving data. Check GPIO32 and the M3/M4 wiring |
 | `inspect_wav.py` reports `OUT OF SYNC` | Press EN to restart the ESP32; the ports are realigned at boot |
 | One channel is unusually loud | Something may be touching the microphone or vibrating. Use `--hpf on` and run `inspect_wav.py` |

@@ -4,7 +4,9 @@
 #include <driver/i2s.h>
 
 // ---- Audio ----
-#define SAMPLE_RATE_HZ      16000   // bring-up: 16k, then 32k, goal 48k
+// Limited by the CP2102 USB-UART bridge (max ~1 Mbaud): 4 ch x 16 bit at 10 kHz
+// uses 88% of 921600 baud. 16 kHz needs 1.3 Mbaud, i.e. an external adapter.
+#define SAMPLE_RATE_HZ      10000
 
 // 32-bit slot -> int16 conversion: (raw32 >> SAMPLE_SHIFT), then clamp.
 // raw32 >> 8 is the native 24-bit value; >> 14 keeps 6 extra bits of gain vs. top-16.
@@ -40,20 +42,20 @@
 #define DMA_BUF_COUNT       8
 #define DMA_BUF_LEN         160     // frames per DMA buffer
 
-// ---- UDP stream (packet format: see CLAUDE.md) ----
-#define PKT_MAGIC           0xD0A0A001u
+// ---- Serial stream over USB (frame formats: see CLAUDE.md) ----
+#define SERIAL_BAUD         921600        // = serial.baudrate in host/config.yaml
+#define SERIAL_TX_BUF       4096          // driver TX ring buffer, bytes
+#define PKT_MAGIC           0xD0A0A001u   // audio frame
+#define TXT_MAGIC           0xD0A0A002u   // text frame (status lines, command replies)
 #define PKT_FRAMES          DMA_BUF_LEN   // frames per packet
 #define PKT_CHANNELS        4
-#define PKT_POOL_SIZE       32            // packets buffered between reader and sender (~320 ms @16k)
+#define PKT_POOL_SIZE       32            // packets buffered between reader and sender (~510 ms @10k)
 
 // ---- High-pass filter (removes sub-audio drift that eats int16 headroom) ----
 // Two cascaded 1st-order DC blockers (12 dB/oct), identical on all channels so
-// inter-channel delays are unaffected. Switchable at runtime (see CTRL_PORT).
+// inter-channel delays are unaffected. Switchable at runtime with the "HPF" command.
 #define HPF_DEFAULT_ON      1
 #define HPF_CUTOFF_HZ       20.0f
-
-// ---- Control channel: UDP text commands, e.g. "HPF 1", "HPF 0", "HPF?" ----
-#define CTRL_PORT           5006
 
 // ---- Diagnostics ----
 #define STATS_REPORT_MS     2000

@@ -1,4 +1,4 @@
-"""Record the ESP32 UDP stream to a raw 4-channel int16 WAV.
+"""Record the ESP32 serial stream to a raw 4-channel int16 WAV.
 
     python recorder.py --duration 60 --label m4_test [--hpf on|off]
 
@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from receiver import CONFIG_PATH, Packet, Receiver, apply_hpf_option, dbfs, load_config
+from receiver import CONFIG_PATH, Packet, Receiver, add_port_argument, dbfs, load_config
 
 HPF_SETTLE_S = 0.5   # packets discarded after switching the filter (transient)
 
@@ -96,9 +96,9 @@ class WavRecorder:
         return meta
 
 
-def setup_hpf(source_ip: str, hpf: str | None, ctrl_port: int) -> bool | None:
-    state = apply_hpf_option(source_ip, hpf, ctrl_port)
-    txt = {True: "ON", False: "OFF", None: "unknown (no reply on control port; old firmware?)"}[state]
+def setup_hpf(rx: Receiver, hpf: str | None) -> bool | None:
+    state = rx.apply_hpf_option(hpf)
+    txt = {True: "ON", False: "OFF", None: "unknown (no reply from the ESP32)"}[state]
     print(f"Firmware 20 Hz high-pass filter: {txt}")
     return state
 
@@ -106,16 +106,16 @@ def setup_hpf(source_ip: str, hpf: str | None, ctrl_port: int) -> bool | None:
 def main():
     cfg = load_config()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", type=int, default=cfg["network"]["udp_port"])
+    add_port_argument(ap, cfg)
     ap.add_argument("--duration", type=float, default=0, help="seconds, 0 = until Ctrl+C")
     ap.add_argument("--label", default="", help="appended to the file name")
     ap.add_argument("--hpf", choices=["on", "off"], default=None, help="switch firmware 20 Hz high-pass filter")
     ap.add_argument("--interval", type=float, default=2.0, help="status interval, seconds")
     args = ap.parse_args()
 
-    rx = Receiver(args.port, cfg["network"]["rcvbuf_bytes"])
+    rx = Receiver(args.port, cfg["serial"]["baudrate"])
     rec = WavRecorder(cfg, args.label)
-    print(f"Listening on UDP :{args.port}, waiting for stream ...")
+    print(f"Reading {rx.port}, waiting for stream ...")
 
     t0 = t_last = None
     settle_until = None
@@ -126,7 +126,8 @@ def main():
         for p in rx.packets():
             now = time.monotonic()
             if p is not None and settle_until is None:
-                rec.extra["hpf"] = setup_hpf(p.addr[0], args.hpf, cfg["network"]["ctrl_port"])
+                rec.extra["hpf"] = setup_hpf(rx, args.hpf)
+                now = time.monotonic()      # waiting for the reply took time
                 settle_until = now + (HPF_SETTLE_S if args.hpf else 0.0)
             if p is None or now < settle_until:
                 if p is None and t0 is None:
@@ -134,7 +135,7 @@ def main():
             else:
                 if t0 is None:
                     t0 = t_last = now
-                    print(f"Recording {p.sample_rate} Hz x {p.data.shape[1]} ch from {p.addr[0]} -> {rec.wav_path}")
+                    print(f"Recording {p.sample_rate} Hz x {p.data.shape[1]} ch from {rx.port} -> {rec.wav_path}")
                 restarted = rx.restarts != restarts_seen
                 restarts_seen = rx.restarts
                 if not rec.write(p, restarted):

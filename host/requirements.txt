@@ -5,4 +5,5 @@ pyroomacoustics
 pyqtgraph
 PyQt6
 pyyaml
+pyserial
 matplotlib

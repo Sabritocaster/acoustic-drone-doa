@@ -4,14 +4,36 @@ Communicate with the user in **Turkish**. Code, comments, identifiers and commit
 
 ## Goal
 
-Detect the **direction** (azimuth, and elevation if feasible) of drones from their sound using a low-cost 4-microphone array, stream raw audio to a Mac over **UDP (Wi-Fi)**, and visualize and record it there. Distance is **out of scope** for a single array (see "Non-goals"). Recordings are always saved raw (4-channel WAV) for offline analysis. (A comparison against the advisor's ReSpeaker array was dropped on 2026-11-06.)
+Detect the **direction** (azimuth, and elevation if feasible) of drones from their sound using a low-cost 4-microphone array, stream raw audio to a Mac over a **USB serial cable** (Wi-Fi/UDP mode removed 2026-12-16), and visualize and record it there. Distance is **out of scope** for a single array (see "Non-goals"). Recordings are always saved raw (4-channel WAV) for offline analysis. (A comparison against the advisor's ReSpeaker array was dropped on 2026-11-06.)
 
 Target range is 50 m, but treat that as a stretch goal. Validate at 10–20 m first.
 
+## Current status (2026-12-16)
+
+Working on the real board: 4 channels at 10 kHz over USB serial (0 of 3752 packets lost in 60 s), WAV recording, live direction display (`host/viz.py`; the user checked it and is satisfied).
+
+Calibrated on 2026-12-16; the result is in `host/config.yaml`. The recordings labelled `yeni_az*` are that calibration set. The one labelled 45° measured 31°; the user says the phone was placed by hand and was not at 45°.
+
+Open points:
+- Not checked: whether the channel delays in `config.yaml` stay the same after an ESP32 reboot. Quick test: same source position, record, press EN, record again, compare `tools/offline_doa.py` results.
+- Not done: 10-minute packet-loss test, outdoor test, real drone test.
+- M2 had an intermittent connection, repaired on 2026-12-16. A level of exactly -270 dBFS (all samples 0) on one channel means it has come back; recording software should warn about it.
+
+### Building new recording / UI software
+
+Build on the existing modules; do not write a new serial parser or DOA.
+- `receiver.Receiver(port, baudrate)`: owns the serial port in a background thread. `.packets()` yields `Packet` (int16 array of shape frames x 4, `lost_before`), or `None` after 1 s without data, and ends when the port is lost. `.command("HPF?")` sends a command. `.error`, `.lost`, `.bad` and `.restarts` give the stream health.
+- `recorder.WavRecorder(cfg, label)`: `.write(packet, restarted)` and `.close(rx)`. Writes a 4-channel WAV plus a JSON file with gaps and metadata; put extra metadata (drone, distance, true angle, notes) in `.extra` before closing.
+- `doa.ArrayModel`, `doa.SrpPhat`, `doa.bandpass`, `doa.circular_median`: direction estimate. Use `ArrayModel.from_config`, never hardcode geometry or sample rate.
+- `viz.py` (PyQt6 + pyqtgraph) already does live direction and recording together: `StreamThread` (ring buffer + recording) and `PolarView` are reusable.
+- **Only one program can open the serial port.** Live view and recording must therefore run in the same process with one `Receiver`.
+- Always save the raw 4-channel audio, never only the computed angle.
+- Test without hardware: `tools/fake_sender.py`, then `--port socket://localhost:5015`.
+
 ## Hardware
 
-- MCU: **ESP32-WROOM-32** (original ESP32, not S3). Board has a CP2102 USB-UART (programming + logs only).
-- Mics: 4x **INMP441** (I2S, 24-bit in a 32-bit slot, left-justified), square layout. Specified as 3.75 cm diameter. Acoustic calibration on 2026-11-13 measured **r ≈ 2.0 cm** (consistent with the spec); a 2026-11-06 fit gave r ≈ 4.05 cm and is no longer valid (setup may have changed). `host/config.yaml` stores the fitted position of each RECORDED channel (keys M1..M4 = WAV channel order), so channel order/orientation quirks are absorbed there; on 2026-11-13 the channels sat at ch1 ≈ left, ch2 ≈ back, ch3 ≈ right, ch4 ≈ front relative to the 0° used in the calibration recordings. Spacing is meant to become adjustable later (10–20 cm gives much better angular resolution), so never hardcode geometry; keep it in config.
+- MCU: **ESP32-WROOM-32** (original ESP32, not S3). Board has a classic CP2102 USB-UART (max ~1 Mbaud; identified 2026-12-16), used for programming and for the audio stream.
+- Mics: 4x **INMP441** (I2S, 24-bit in a 32-bit slot, left-justified), square layout. Opposite mics are **8 cm** apart (ruler, 2026-12-16), so r ≈ 4 cm; the acoustic fit of 2026-12-16 gave 3.6–4.1 cm. (Fits on 2026-11-06 gave 4.05 cm and on 2026-11-13 about 2.0 cm; the latter does not match this array.) `host/config.yaml` stores the fitted position of each RECORDED channel (keys M1..M4 = WAV channel order); on 2026-12-16 ch1 = front, ch2 = right, ch3 = back, ch4 = left, as in the nominal layout. The same fit found channel delays of 0 / -1.20 / -1.84 / -1.84 samples at 10 kHz, larger than expected; whether they stay the same after a reboot is still to be checked. Spacing is meant to become adjustable later (10–20 cm gives much better angular resolution), so never hardcode geometry; keep it in config.
 - Axis convention: azimuth 0° = toward M1 (front), positive clockwise seen from above. Mic positions with radius r: M1 (0, +r), M2 (+r, 0), M3 (0, -r), M4 (-r, 0).
 
 ### Wiring (do not change without asking the user)
@@ -45,18 +67,23 @@ Channel order in all data: `[M1, M2, M3, M4]` = `[I2S0-L, I2S0-R, I2S1-L, I2S1-R
 
 - VS Code + **PlatformIO**, Arduino framework.
 - Use Arduino-ESP32 **core 2.0.x** (legacy `driver/i2s.h`, `I2S_MODE_SLAVE` on `I2S_NUM_1`). Verify in `pio` output that `framework-arduinoespressif32` is 2.0.x. Do not migrate to core 3.x / `i2s_std` unless the user asks.
-- Commands: `pio run`, `pio run -t upload`, `pio device monitor -b 115200`.
-- Wi-Fi credentials and Mac IP/port in `firmware/include/secrets.h` (gitignored). Provide `secrets.example.h`.
+- Commands: `pio run`, `pio run -t upload`. To watch the board, run `host/receiver.py`; the serial monitor shows binary data (only the boot text is readable, at 921600 baud).
+- No Wi-Fi and no `secrets.h` any more. An old local `secrets.h` may still exist; it is unused and stays gitignored.
 
-## Data path: UDP
+## Data path: USB serial
 
-- Sample rate is a compile-time config. Bring-up at **16 kHz**, then **32 kHz**, goal **48 kHz** (3 Mbps payload at 48 kHz, which is near the practical ESP32 Wi-Fi UDP limit; 32 kHz has comfortable margin).
+- UART0 through the on-board CP2102 at **921600 baud**, 8N1 (10 bits per byte on the wire).
+- Sample rate is a compile-time config, default **10 kHz**. The stream then uses 88% of the line; 16 kHz needs 1.3 Mbaud, which the CP2102 cannot do. A `static_assert` rejects rates that do not fit. Higher rates need an external adapter (CP2102N up to 3 Mbaud, FT232H for 48 kHz) on another UART.
+- 10 kHz gives a 5 kHz Nyquist limit, above the 200 Hz - 4 kHz DOA band. The ReSpeaker array records at 16 kHz; resample its files to 10 kHz for a comparison.
 - 16-bit samples, 4 channels interleaved per frame.
-- `WiFi.setSleep(false)`, 2.4 GHz only. Prefer a dedicated router; ESP32 soft-AP is an alternative.
-- Two FreeRTOS tasks with a queue/ring buffer: I2S reader (core 1) and UDP sender (core 0). **No `Serial.print` and no heap allocation in the streaming path.**
+- Two FreeRTOS tasks with a queue: I2S reader (core 1) and serial sender (core 0). **No text output and no heap allocation in the streaming path.**
+- After streaming starts the port carries binary frames only. **Never call `Serial.print` after that; use `send_text()`.** Each frame must be a single `Serial.write()` so frames do not interleave.
 - All 4 channels of a frame ALWAYS travel in the same packet so packet loss never misaligns channels.
+- No flow control: bytes lost on the way show up as a bad CRC and a `seq` gap.
 
-### Packet format (little-endian, packed)
+### Frame formats (little-endian, packed)
+
+Audio frame:
 
 ```
 offset size field
@@ -67,30 +94,39 @@ offset size field
 14     2    frames       (frames in this packet, default 160)
 16     1    channels     (= 4)
 17     1    bits         (= 16)
-18     2    reserved
+18     2    crc          (CRC-16 of header bytes 0..17, then the payload)
 20     ...  payload: frames * channels * int16, interleaved [M1,M2,M3,M4]
 ```
 
-Default 160 frames x 4 ch x 2 B = 1280 B payload + 20 B header (< MTU). UDP port 5005.
+Default 160 frames x 4 ch x 2 B = 1280 B payload + 20 B header.
+
+Text frame (status lines and command replies):
+
+```
+0      4    magic        = 0xD0A0A002
+4      2    len          (text bytes)
+6      2    crc          (CRC-16 of header bytes 0..5, then the text)
+8      ...  text: "R:<command reply>" or "L:<log line>"
+```
+
+CRC is CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), in `firmware/include/crc16.h`; Python equivalent `binascii.crc_hqx(data, 0xFFFF)`. The receiver finds frames by magic + CRC, so boot text and damaged bytes are skipped.
 
 Receiver detects loss from `seq` gaps. Lost packets are zero-filled in recordings and the corresponding DOA windows are skipped, not processed.
-
-(A wired UART transport was considered; if added later, reuse the exact same frame format.)
 
 ### Control channel and high-pass filter
 
 - The firmware applies an optional 20 Hz high-pass (two cascaded 1st-order DC blockers, identical on all channels) before the int16 conversion, so sub-audio drift does not clip. Default on (`HPF_DEFAULT_ON`).
-- Text commands over UDP to the ESP32 on port **5006** (`CTRL_PORT`), or typed into the serial monitor: `HPF 1`, `HPF 0`, `HPF?`, `SYNC` (re-align the two I2S ports). The reply is the new state, e.g. `HPF 1`, or `SYNC OK`.
-- Host: `recorder.py` / `viz.py` take `--hpf on|off`. The state is always queried and stored as `"hpf"` in the recording's JSON metadata. The stream packet format is unchanged.
+- Text commands, one per line, written to the same serial port: `HPF 1`, `HPF 0`, `HPF?`, `SYNC` (re-align the two I2S ports). The reply is a text frame with the new state, e.g. `HPF 1`, or `SYNC OK`.
+- Host: `recorder.py` / `viz.py` take `--hpf on|off`. The state is always queried and stored as `"hpf"` in the recording's JSON metadata. `receiver.py --cmd SYNC` sends any command.
 
 ## Mac side (Python 3.11+)
 
-Dependencies: numpy, scipy, soundfile, pyroomacoustics, pyqtgraph + PyQt (or matplotlib), pyyaml, pyserial (only if wired transport is added).
+Dependencies: numpy, scipy, soundfile, pyroomacoustics, pyqtgraph + PyQt (or matplotlib), pyyaml, pyserial.
 
 ```
 host/
-  config.yaml     # fs, mic geometry, ports, filter band, window/hop
-  receiver.py     # UDP socket (SO_RCVBUF >= 4 MB), seq/loss tracking
+  config.yaml     # serial port, mic geometry, filter band, window/hop
+  receiver.py     # serial port reader thread, frame parser, CRC, seq/loss tracking
   recorder.py     # raw 4-channel WAV (int16) into ../recordings/
   doa.py          # GCC-PHAT, SRP-PHAT (and MUSIC) on mic geometry
   viz.py          # live polar plot, angle-vs-time, spectrogram
@@ -101,7 +137,7 @@ Processing defaults: band-pass ~200 Hz–4 kHz (below Nyquist), windows ~4096 sa
 
 ## Expected performance (set expectations)
 
-- Angular resolution depends strongly on aperture. At 3.75 cm the raw one-sample angular step is about 11° at 48 kHz and 33° at 16 kHz (worst case); sub-sample interpolation improves this several-fold at good SNR. Increasing spacing to 10–20 cm helps more than raising the sample rate.
+- Angular resolution depends strongly on aperture. At 3.75 cm the raw one-sample angular step is about 11° at 48 kHz, 33° at 16 kHz and over 50° at 10 kHz (worst case); sub-sample interpolation improves this several-fold at good SNR. Increasing spacing to 10–20 cm helps more than raising the sample rate.
 - INMP441 SNR (~61 dB) and low sensitivity limit range. 50 m may not be reachable for small drones.
 - A planar array resolves a source above the plane; below-plane sources are mirrored.
 
@@ -114,11 +150,11 @@ Processing defaults: band-pass ~200 Hz–4 kHz (below Nyquist), windows ~4096 sa
 
 1. M1+M2 only on I2S0: confirm both channels toggle with sound, check levels.
 2. Add I2S1 slave (M3+M4): clap test for sample alignment and channel order.
-3. Stream over UDP at 16 kHz with sequence counters: measure packet loss over 10 minutes.
+3. Stream over USB serial at 10 kHz with sequence counters: measure packet loss over 10 minutes.
 4. Host receiver + WAV recorder; verify recorded channels in an audio editor.
 5. Offline DOA on recordings with a phone playing drone sound from known angles (0°, 90°, 180°, 270°); calibrate mic order and sign conventions.
 6. Live visualization.
-7. Raise sample rate (32/48 kHz), widen mic spacing, test with a real drone at increasing distance.
+7. Widen mic spacing (higher sample rates need a faster USB-UART adapter), test with a real drone at increasing distance.
 
 ## Working rules for Claude
 

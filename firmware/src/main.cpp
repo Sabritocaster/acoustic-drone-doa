@@ -1,16 +1,19 @@
-// Step 3 of the test plan: stream 4-channel audio over UDP.
+// Stream 4-channel audio to the computer over the USB serial port.
 //
 //   reader_task (core 1): I2S0 master (M1+M2) + I2S1 slave (M3+M4) -> int16
 //                         packets from a static pool -> ready queue
-//   sender_task (core 0): ready queue -> sendto() -> free queue
-//   loop():               diagnostics every STATS_REPORT_MS, control commands
-//                         (UDP CTRL_PORT or Serial): "HPF 1" / "HPF 0" / "HPF?"
+//   sender_task (core 0): ready queue -> CRC -> Serial -> free queue
+//   loop():               diagnostics every STATS_REPORT_MS, commands from the
+//                         host (text lines): "HPF 1" / "HPF 0" / "HPF?" / "SYNC"
 //
-// No Serial output and no heap allocation in reader/sender tasks.
+// Once streaming starts the port carries binary frames only: audio (PKT_MAGIC)
+// and text (TXT_MAGIC). Never call Serial.print after that point; use
+// send_text(). Each frame is a single Serial.write(), which holds the UART lock,
+// so frames from different tasks cannot interleave.
+// No text output and no heap allocation in reader/sender tasks.
 
 #include <Arduino.h>
-#include <WiFi.h>
-#include <lwip/sockets.h>
+#include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_rom_gpio.h>
 #include <soc/gpio_sig_map.h>
@@ -18,12 +21,7 @@
 #include <soc/gpio_periph.h>
 #include <atomic>
 #include "config.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#else
-#error "Copy include/secrets.example.h to include/secrets.h and fill in your Wi-Fi / host settings."
-#endif
+#include "crc16.h"
 
 static constexpr int kWarmupMs = 300;   // INMP441 start-up garbage
 
@@ -36,7 +34,7 @@ struct __attribute__((packed)) PacketHeader {
     uint16_t frames;
     uint8_t  channels;
     uint8_t  bits;
-    uint16_t reserved;
+    uint16_t crc;       // CRC-16 of header bytes 0..17 followed by the payload
 };
 static_assert(sizeof(PacketHeader) == 20, "header must be 20 bytes");
 
@@ -45,7 +43,16 @@ struct __attribute__((packed)) Packet {
     int16_t      pcm[PKT_FRAMES * PKT_CHANNELS];   // interleaved [M1, M2, M3, M4]
 };
 static_assert(sizeof(Packet) == 20 + PKT_FRAMES * PKT_CHANNELS * 2, "packet size");
-static_assert(sizeof(Packet) <= 1472, "packet must fit in one UDP datagram without fragmentation");
+// 10 bits per byte on the wire (8N1); keep some room for text frames.
+static_assert((uint64_t)sizeof(Packet) * 10 * SAMPLE_RATE_HZ / PKT_FRAMES <= (uint64_t)SERIAL_BAUD * 95 / 100,
+              "audio stream does not fit in SERIAL_BAUD");
+
+struct __attribute__((packed)) TextHeader {
+    uint32_t magic;
+    uint16_t len;       // text bytes that follow
+    uint16_t crc;       // CRC-16 of header bytes 0..5 followed by the text
+};
+static_assert(sizeof(TextHeader) == 8, "text header must be 8 bytes");
 
 static Packet        pool[PKT_POOL_SIZE];
 static QueueHandle_t q_free;    // indices of free packets
@@ -59,7 +66,6 @@ static std::atomic<uint32_t> st_packets{0};     // packets produced by reader
 static std::atomic<uint32_t> st_pool_drop{0};   // reader found no free packet
 static std::atomic<uint32_t> st_read_err0{0}, st_read_err1{0};
 static std::atomic<uint32_t> st_sent{0};
-static std::atomic<uint32_t> st_send_err{0};
 static std::atomic<uint32_t> st_clip{0};
 static std::atomic<uint32_t> st_ready_max{0};   // max queue depth seen
 
@@ -358,7 +364,7 @@ static void reader_task(void*) {
         p.h.frames      = PKT_FRAMES;
         p.h.channels    = PKT_CHANNELS;
         p.h.bits        = 16;
-        p.h.reserved    = 0;
+        p.h.crc         = 0;    // filled in by sender_task
 
         uint32_t clip = 0;
         int16_t* o = p.pcm;
@@ -398,90 +404,38 @@ static void reader_task(void*) {
 }
 
 static void sender_task(void*) {
-    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
-    sockaddr_in dst = {};
-    dst.sin_family = AF_INET;
-    dst.sin_port   = htons(HOST_PORT);
-    inet_aton(HOST_IP, &dst.sin_addr);
-
     for (;;) {
         uint8_t idx;
         xQueueReceive(q_ready, &idx, portMAX_DELAY);
-        int r = -1;
-        if (sock >= 0 && WiFi.status() == WL_CONNECTED) {
-            // Errors are transient (TX buffers full, ARP still resolving right after
-            // connect): back off and retry. The pool absorbs ~320 ms of delay.
-            for (int attempt = 0; attempt < 5; attempt++) {
-                r = sendto(sock, &pool[idx], sizeof(Packet), 0, (sockaddr*)&dst, sizeof(dst));
-                if (r >= 0) break;
-                vTaskDelay(pdMS_TO_TICKS(2));
-            }
-        }
-        if (r == (int)sizeof(Packet)) st_sent++; else st_send_err++;
+        Packet& p = pool[idx];
+        p.h.crc = crc16_ccitt(p.pcm, sizeof(p.pcm), crc16_ccitt(&p.h, offsetof(PacketHeader, crc)));
+        Serial.write((const uint8_t*)&p, sizeof(p));    // blocks while the TX buffer is full
+        st_sent++;
         xQueueSend(q_free, &idx, 0);
     }
 }
 
-// ---------------------------------------------------------------- Arduino
-static void wifi_connect() {
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.printf("Wi-Fi: connecting to '%s'", WIFI_SSID);
-    uint32_t t0 = millis();
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(250);
-        Serial.print('.');
-        if (millis() - t0 > 20000) {
-            // Diagnose: status code + which 2.4 GHz networks are actually visible.
-            wl_status_t st = WiFi.status();
-            Serial.printf("\nWi-Fi: timeout, status %d (%s)\n", st,
-                          st == WL_NO_SSID_AVAIL ? "network not found" :
-                          st == WL_CONNECT_FAILED ? "connect failed - wrong password?" :
-                          st == WL_DISCONNECTED ? "disconnected" : "other");
-            WiFi.disconnect();
-            int n = WiFi.scanNetworks();
-            bool found = false;
-            Serial.printf("Wi-Fi: %d networks visible (2.4 GHz only):\n", n);
-            for (int i = 0; i < n; i++) {
-                bool match = WiFi.SSID(i) == WIFI_SSID;
-                found |= match;
-                Serial.printf("  %s '%s'  RSSI %d  ch %d\n", match ? "*" : " ",
-                              WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
-            }
-            WiFi.scanDelete();
-            Serial.printf("Wi-Fi: '%s' %s, retrying\n", WIFI_SSID,
-                          found ? "IS visible (check password)" : "NOT visible (2.4 GHz? hotspot screen open?)");
-            WiFi.begin(WIFI_SSID, WIFI_PASS);
-            t0 = millis();
-        }
-    }
-    Serial.printf("\nWi-Fi: connected, IP %s, RSSI %d dBm, channel %d\n",
-                  WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
-    Serial.printf("UDP  : -> %s:%d, %u B/packet, %.1f packets/s\n",
-                  HOST_IP, HOST_PORT, (unsigned)sizeof(Packet),
-                  (float)SAMPLE_RATE_HZ / PKT_FRAMES);
+// ---------------------------------------------------------------- text frames
+// kind 'R' = reply to a command, 'L' = log/status line. Called from loop() only.
+static void send_text(char kind, const char* fmt, ...) {
+    static uint8_t buf[sizeof(TextHeader) + 256];
+    char* text = (char*)buf + sizeof(TextHeader);
+    const size_t cap = sizeof(buf) - sizeof(TextHeader);
+    text[0] = kind;
+    text[1] = ':';
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(text + 2, cap - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    size_t len = 2 + ((size_t)n < cap - 2 ? (size_t)n : cap - 3);
+    TextHeader h = {TXT_MAGIC, (uint16_t)len, 0};
+    h.crc = crc16_ccitt(text, len, crc16_ccitt(&h, offsetof(TextHeader, crc)));
+    memcpy(buf, &h, sizeof(h));
+    Serial.write(buf, sizeof(h) + len);
 }
 
 // ---------------------------------------------------------------- control
-static int ctrl_sock = -1;
-
-static void ctrl_init() {
-    ctrl_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
-    sockaddr_in a = {};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(CTRL_PORT);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (ctrl_sock < 0 || bind(ctrl_sock, (sockaddr*)&a, sizeof(a)) < 0) {
-        Serial.println("CTRL: socket/bind failed");
-        ctrl_sock = -1;
-        return;
-    }
-    fcntl(ctrl_sock, F_SETFL, O_NONBLOCK);
-    Serial.printf("CTRL : UDP port %d, commands: HPF 1 | HPF 0 | HPF? | SYNC\n", CTRL_PORT);
-}
-
 // Returns the reply for a command line, or nullptr if unknown.
 static const char* ctrl_handle(const char* cmd) {
     while (*cmd == ' ') cmd++;
@@ -493,19 +447,6 @@ static const char* ctrl_handle(const char* cmd) {
 }
 
 static void ctrl_poll() {
-    char buf[64];
-    if (ctrl_sock >= 0) {
-        sockaddr_in from = {};
-        socklen_t fl = sizeof(from);
-        int n = recvfrom(ctrl_sock, buf, sizeof(buf) - 1, 0, (sockaddr*)&from, &fl);
-        if (n > 0) {
-            buf[n] = 0;
-            const char* r = ctrl_handle(buf);
-            if (!r) r = "ERR unknown command";
-            sendto(ctrl_sock, r, strlen(r), 0, (sockaddr*)&from, fl);
-            Serial.printf("CTRL : '%s' -> %s\n", buf, r);
-        }
-    }
     static char line[64];
     static size_t len = 0;
     while (Serial.available()) {
@@ -514,7 +455,7 @@ static void ctrl_poll() {
             if (len) {
                 line[len] = 0;
                 const char* r = ctrl_handle(line);
-                Serial.printf("CTRL : '%s' -> %s\n", line, r ? r : "ERR unknown command");
+                send_text('R', "%s", r ? r : "ERR unknown command");
                 len = 0;
             }
         } else if (len < sizeof(line) - 1) {
@@ -524,25 +465,28 @@ static void ctrl_poll() {
 }
 
 void setup() {
-    Serial.begin(115200);
-    delay(1500);    // give the serial monitor time to attach after reset
+    Serial.setTxBufferSize(SERIAL_TX_BUF);
+    Serial.begin(SERIAL_BAUD);
+    delay(200);
     Serial.println();
-    Serial.println("=== DOA firmware - UDP streaming ===");
+    Serial.println("=== DOA firmware - USB serial streaming ===");
     Serial.printf("Arduino-ESP32 core %d.%d.%d, IDF %s\n",
                   ESP_ARDUINO_VERSION_MAJOR, ESP_ARDUINO_VERSION_MINOR,
                   ESP_ARDUINO_VERSION_PATCH, esp_get_idf_version());
     Serial.printf("SAMPLE_SHIFT=%d  swap I2S0=%d I2S1=%d  oddSlotDelay=%d  HPF %s (%.0f Hz)\n", SAMPLE_SHIFT,
                   I2S0_SWAP_LR, I2S1_SWAP_LR, I2S_ODD_SLOT_DELAY, HPF_DEFAULT_ON ? "on" : "off", HPF_CUTOFF_HZ);
 
-    wifi_connect();
-    ctrl_init();
-
     q_free  = xQueueCreate(PKT_POOL_SIZE, sizeof(uint8_t));
     q_ready = xQueueCreate(PKT_POOL_SIZE, sizeof(uint8_t));
     for (uint8_t i = 0; i < PKT_POOL_SIZE; i++) xQueueSend(q_free, &i, 0);
 
     i2s_all_init();
-    xTaskCreatePinnedToCore(sender_task, "udp_sender", 4096, nullptr, 5,  nullptr, 0);
+    Serial.printf("Stream: %d baud, %u B/packet, %.1f packets/s\n", SERIAL_BAUD,
+                  (unsigned)sizeof(Packet), (float)SAMPLE_RATE_HZ / PKT_FRAMES);
+    Serial.flush();
+    esp_log_level_set("*", ESP_LOG_NONE);   // binary frames only from here on
+
+    xTaskCreatePinnedToCore(sender_task, "tx_sender", 4096, nullptr, 5,  nullptr, 0);
     xTaskCreatePinnedToCore(reader_task, "i2s_reader", 4096, nullptr, 10, nullptr, 1);
 }
 
@@ -552,20 +496,20 @@ void loop() {
     ctrl_poll();
     if (g_align.count != align_seen) {
         align_seen = g_align.count;
-        Serial.printf("ALIGN #%lu: first buffer port0 %ld us, port1 %ld us | buffers %d / %d | "
-                      "port1-port0 offset %.2f frames -> delay port%d by %d frames\n",
+        send_text('L', "ALIGN #%lu: first buffer port0 %ld us, port1 %ld us | buffers %d / %d | "
+                      "port1-port0 offset %.2f frames -> delay port%d by %d frames",
                       (unsigned long)align_seen, (long)g_align.first0_us, (long)g_align.first1_us,
                       g_align.n0, g_align.n1, g_align.offset_frames,
                       g_align.delay_port, g_align.delay_frames);
     }
     if (millis() - last_ms < STATS_REPORT_MS) { delay(20); return; }
     last_ms = millis();
-    Serial.printf("t=%7lu ms | pkts %lu sent %lu | poolDrop %lu sendErr %lu | rdErr %lu %lu"
-                  " | resync %lu | clip %lu | qMax %lu | HPF %d | RSSI %d %s\n",
+    send_text('L', "t=%7lu ms | pkts %lu sent %lu | poolDrop %lu | rdErr %lu %lu"
+                  " | resync %lu | clip %lu | qMax %lu | HPF %d",
                   (unsigned long)last_ms,
                   (unsigned long)st_packets.load(), (unsigned long)st_sent.load(),
-                  (unsigned long)st_pool_drop.load(), (unsigned long)st_send_err.load(),
+                  (unsigned long)st_pool_drop.load(),
                   (unsigned long)st_read_err0.load(), (unsigned long)st_read_err1.load(),
                   (unsigned long)st_resync.load(), (unsigned long)st_clip.load(), (unsigned long)st_ready_max.load(),
-                  hpf_on.load() ? 1 : 0, WiFi.RSSI(), WiFi.status() == WL_CONNECTED ? "" : "DISCONNECTED");
+                  hpf_on.load() ? 1 : 0);
 }

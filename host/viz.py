@@ -26,7 +26,7 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from doa import ArrayModel, SrpPhat, bandpass, circular_median
-from receiver import Receiver, load_config
+from receiver import Receiver, add_port_argument, load_config
 from recorder import WavRecorder, setup_hpf
 
 RING_S = 4.0            # seconds of audio kept for processing
@@ -38,16 +38,15 @@ SPEC_COLS = 300
 class StreamThread(threading.Thread):
     """Receives packets into a ring buffer; optionally records them."""
 
-    def __init__(self, rx: Receiver, rec: WavRecorder | None, hpf: str | None, ctrl_port: int):
+    def __init__(self, rx: Receiver, rec: WavRecorder | None, hpf: str | None):
         super().__init__(daemon=True)
-        self.rx, self.rec, self.hpf_arg, self.ctrl_port = rx, rec, hpf, ctrl_port
+        self.rx, self.rec, self.hpf_arg = rx, rec, hpf
         self.lock = threading.Lock()
         self.fs = None
         self.ring = None
         self.total = 0                  # frames written (incl. zero fill)
         self.gap_until = 0              # windows ending before this index contain zeros
         self.hpf_state = None
-        self.source = None
         self.pkt_times: deque = deque(maxlen=200)
         self.running = True
         self.restarts_seen = 0
@@ -59,8 +58,7 @@ class StreamThread(threading.Thread):
             if p is None:
                 continue
             if self.fs is None:
-                self.source = p.addr[0]
-                self.hpf_state = setup_hpf(p.addr[0], self.hpf_arg, self.ctrl_port)
+                self.hpf_state = setup_hpf(self.rx, self.hpf_arg)
                 if self.rec is not None:
                     self.rec.extra["hpf"] = self.hpf_state
                 with self.lock:
@@ -163,9 +161,9 @@ class MainWindow(QtWidgets.QWidget):
         self.az_step = pc["azimuth_step_deg"]
         self.min_rms = 32768 * 10 ** (args.min_dbfs / 20)
 
-        self.rx = Receiver(args.port, cfg["network"]["rcvbuf_bytes"])
+        self.rx = Receiver(args.port, cfg["serial"]["baudrate"])
         self.rec = None if args.no_record else WavRecorder(cfg, args.label)
-        self.stream = StreamThread(self.rx, self.rec, args.hpf, cfg["network"]["ctrl_port"])
+        self.stream = StreamThread(self.rx, self.rec, args.hpf)
         self.stream.start()
 
         self.srp = None
@@ -299,8 +297,8 @@ class MainWindow(QtWidgets.QWidget):
         rec = f"{self.rec.wav_path.name}  ({self.rec.seconds:6.1f} s)" if self.rec else "off"
         hpf = {True: "ON", False: "OFF", None: "?"}[st.hpf_state]
         self.status.setText(
-            f"source      {st.source}   fs {fs} Hz   {rate:5.1f} pkt/s\n"
-            f"lost        {self.rx.lost} pkts ({100.0 * self.rx.lost / max(tot, 1):.3f}%)   restarts {self.rx.restarts}\n"
+            f"source      {self.rx.port}{'  PORT LOST' if self.rx.error else ''}   fs {fs} Hz   {rate:5.1f} pkt/s\n"
+            f"lost        {self.rx.lost} pkts ({100.0 * self.rx.lost / max(tot, 1):.3f}%)   bad CRC {self.rx.bad}   restarts {self.rx.restarts}\n"
             f"HPF 20 Hz   {hpf}\n"
             f"band        {self.model.band[0]:.0f}-{self.model.band[1]:.0f} Hz, level {20 * np.log10(band_rms / 32768 + 1e-12):6.1f} dBFS"
             f"  (threshold {self.args.min_dbfs:.0f})\n"
@@ -322,7 +320,7 @@ class MainWindow(QtWidgets.QWidget):
 def main():
     cfg = load_config()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", type=int, default=cfg["network"]["udp_port"])
+    add_port_argument(ap, cfg)
     ap.add_argument("--label", default="live")
     ap.add_argument("--no-record", action="store_true")
     ap.add_argument("--hpf", choices=["on", "off"], default=None, help="switch firmware 20 Hz high-pass filter")

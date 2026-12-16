@@ -54,7 +54,7 @@ def main():
     t, az, lags = np.array(t), np.array(az), np.array(lags)
 
     print(f"{args.wav.name}: {len(az)} windows ({args.window} @ {fs} Hz, hop {args.hop}), "
-          f"band {model.band[0]:.0f}-{model.band[1]:.0f} Hz, channel_delay {model.channel_delay.tolist()}\n")
+          f"band {model.band[0]:.0f}-{model.band[1]:.0f} Hz, channel_delay {model.channel_delay.tolist()} @ {model.delay_fs:.0f} Hz\n")
     print("  time   az(deg)  spread")
     for sec in np.unique(np.floor(t).astype(int)):
         m = np.floor(t).astype(int) == sec

@@ -28,15 +28,18 @@ class ArrayModel:
     positions: np.ndarray            # (M, 3) metres
     c: float                         # speed of sound, m/s
     band: tuple[float, float]        # Hz
-    channel_delay: np.ndarray        # (M,) samples; measured extra delay per channel, compensated
+    channel_delay: np.ndarray        # (M,) samples at delay_fs; measured extra delay per channel, compensated
+    delay_fs: float = 16000.0        # sample rate at which channel_delay was measured
 
     @classmethod
     def from_config(cls, cfg: dict) -> "ArrayModel":
         mics = cfg["array"]["mics"]
         pos = np.array([mics[k] for k in sorted(mics)], dtype=float)   # M1..M4
-        cal = (cfg.get("calibration") or {}).get("channel_delay_samples") or [0.0] * len(pos)
+        cal_cfg = cfg.get("calibration") or {}
+        cal = cal_cfg.get("channel_delay_samples") or [0.0] * len(pos)
         return cls(pos, float(cfg["array"]["speed_of_sound"]),
-                   tuple(cfg["processing"]["bandpass_hz"]), np.asarray(cal, dtype=float))
+                   tuple(cfg["processing"]["bandpass_hz"]), np.asarray(cal, dtype=float),
+                   float(cal_cfg.get("sample_rate", 16000)))
 
     @property
     def n_mics(self) -> int:
@@ -73,7 +76,7 @@ def _spectra(frame: np.ndarray, model: ArrayModel, fs: float, nfft: int):
     n = frame.shape[0]
     X = np.fft.rfft(frame * np.hanning(n)[:, None], nfft, axis=0)       # (F, M)
     f = np.fft.rfftfreq(nfft, 1 / fs)
-    X = X * np.exp(2j * np.pi * f[:, None] * model.channel_delay[None, :] / fs)
+    X = X * np.exp(2j * np.pi * f[:, None] * model.channel_delay[None, :] / model.delay_fs)
     m = (f >= model.band[0]) & (f <= model.band[1])
     return f[m], X[m]
 

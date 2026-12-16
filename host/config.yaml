@@ -1,28 +1,27 @@
 # Host-side configuration. Must match firmware/include/config.h where noted.
 
-network:
-  udp_port: 5005            # = HOST_PORT in firmware secrets.h
-  ctrl_port: 5006           # = CTRL_PORT in firmware config.h (text commands)
-  rcvbuf_bytes: 8388608     # SO_RCVBUF request (>= 4 MB)
+serial:
+  port: auto                # auto = the only connected CP2102, or e.g. /dev/cu.usbserial-0001
+  baudrate: 921600          # = SERIAL_BAUD in firmware config.h
 
 stream:
-  sample_rate: 16000        # = SAMPLE_RATE_HZ (receiver also reads it from each packet)
+  sample_rate: 10000        # = SAMPLE_RATE_HZ (receiver also reads it from each packet)
   channels: 4               # order [M1, M2, M3, M4]
 
 # Mic geometry (metres). Azimuth 0 deg = toward the front, positive clockwise seen from above.
 # x = right, y = front, z = up.
 # Entries are the positions of RECORDED CHANNELS 1..4 (keys M1..M4 = WAV channel order),
-# fitted acoustically by tools/calibrate.py on 2026-11-13 (recordings 20261113_1325..1326,
-# white noise at 40-50 cm, residual 0.10 samples). In that session the channels sat at
-# ch1 ~267 deg (left), ch2 ~200 deg (back), ch3 ~85 deg (right), ch4 ~15 deg (front),
-# radius ~2.0 cm. Held-out check: 45 deg -> 51 deg. 0 deg is the direction used as 0 deg
-# in those recordings. Previous fit (2026-11-06, r = 4.05 cm square) is no longer valid.
+# fitted acoustically by tools/calibrate.py on 2026-12-16 (recordings 20261216_2228..2230
+# *_yeni_az000/090/180/270, white noise at 40-50 cm, residual 0.09 samples at 10 kHz).
+# ch1 = front, ch2 = right, ch3 = back, ch4 = left, radius 3.6-4.1 cm (ruler: 8 cm between
+# opposite mics). Held-out recording labelled 45 deg gave 30.5 deg; its lags fit ~31 deg,
+# so the phone was probably misplaced. To be repeated.
 array:
   mics:
-    M1: [-0.0188, -0.0011, 0.0]
-    M2: [-0.0074, -0.0205, 0.0]
-    M3: [ 0.0208,  0.0020, 0.0]
-    M4: [ 0.0054,  0.0196, 0.0]
+    M1: [-0.0024,  0.0356, 0.0]
+    M2: [ 0.0407,  0.0035, 0.0]
+    M3: [ 0.0017, -0.0378, 0.0]
+    M4: [-0.0401, -0.0013, 0.0]
   speed_of_sound: 343.0
 
 processing:
@@ -34,8 +33,9 @@ processing:
 recording:
   dir: ../recordings
 
-# Residual extra delay of each channel in samples (M1 = 0); doa.py compensates it.
-# The L/R slot swap and the 1-sample slot offset are fixed in firmware
-# (I2S*_SWAP_LR, I2S_ODD_SLOT_DELAY), so this should stay ~0.
+# Extra delay of each channel (M1 = 0), compensated by doa.py. The values are in samples
+# at `sample_rate` below; doa.py converts them to time, so they also apply to other rates.
+# Larger than expected (they should be ~0). Not yet checked: are they the same after a reboot?
 calibration:
-  channel_delay_samples: [0.0, 0.29, -0.57, -0.78]   # 2026-11-13 fit
+  sample_rate: 10000
+  channel_delay_samples: [0.0, -1.20, -1.84, -1.84]   # 2026-12-16 fit
